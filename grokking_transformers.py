@@ -15,7 +15,8 @@ import time
 import torch.nn.functional as F
 import einops
 import random 
-from . import helpers 
+#from . import helpers 
+import helpers
 from dataclasses import dataclass
 import os
 import wandb
@@ -53,7 +54,7 @@ class Config():
     act_type: str = 'ReLU' #@param ['ReLU', 'GeLU']
 
 
-    device: t.device = t.device("cuda")
+    device: t.device = t.device('cpu') # t.device("cuda")
 
     # TODO ankify the privileged basis concept- a priori vs etc. ; consider writing up an explanation of privileged basis
 
@@ -464,7 +465,7 @@ class Trainer:
     '''
 
     def __init__(self, config : Config, model = None) -> None:
-        wandb.init(project = "grokking", config = dataclasses.asdict(config))
+        #wandb.init(project = "grokking", config = dataclasses.asdict(config))
         self.model = model if model is not None else Transformer(config, use_cache=False)
         self.model.to(config.device)
         self.optimizer = optim.AdamW(self.model.parameters(), lr = config.lr, weight_decay=config.weight_decay, betas=(0.9, 0.98))
@@ -478,7 +479,8 @@ class Trainer:
         self.test_losses = []
         self.config = config
 
-    def save_epoch(self, epoch, save_to_wandb = True):
+    # TODO: used to be save_to_wandb = TRUE
+    def save_epoch(self, epoch, save_to_wandb = False): 
         ''' precondition! train loss and test losses have been appended to '''
         save_dict = {
             'model': self.model.state_dict(),
@@ -519,7 +521,7 @@ class Trainer:
             t.save(save_dict, helpers.root/self.run_name/'init.pth')
 
 
-    def post_training_save(self, save_optimizer_and_scheduler = True, log_to_wandb = True):
+    def post_training_save(self, save_optimizer_and_scheduler = True, log_to_wandb = False):
         if not self.config.save_models:
             os.makedirs(helpers.root/self.run_name, exist_ok=True)
         save_dict = {
@@ -543,47 +545,71 @@ class Trainer:
     def take_metrics(self, train, epoch):
         with t.inference_mode():
             def sum_sq_weights():
-                # TODO refactor- taken from app code
                 row = []
                 for name, param in self.model.named_parameters():
                     row.append(param.pow(2).sum().item())
                 return row
 
-            print('taking metrics')
+            print(f'\n=== Taking metrics at epoch {epoch} ===')
 
             all_data = t.tensor([(i, j, self.config.p) for i in range(self.config.p) for j in range(self.config.p)]).to(self.config.device)
-            # TODO calculate key freqs is the most expensive part of this
-            key_freqs = calculate_key_freqs(config = self.config, model = self.model, all_data = all_data) 
-            logits = self.model(all_data)[:, -1, :-1] # TODO i think this is equivalent to what's in the new paper?
+            
+            # Calculate key frequencies
+            key_freqs = calculate_key_freqs(config = self.config, model = self.model, all_data = all_data)
+            print(f'Key frequencies: {key_freqs}')
+            
+            logits = self.model(all_data)[:, -1, :-1]
             fourier_basis = make_fourier_basis(config = self.config)
             is_train, is_test = self.config.is_train_is_test(train = train)
             labels = t.tensor([self.config.fn(i, j) for i, j, _ in all_data]).to(self.config.device)
 
+            # Calculate metrics
+            trig_loss_val = calculate_trig_loss(
+                config = self.config,
+                model = self.model,
+                train = train,
+                key_freqs = key_freqs,
+                is_test=is_test,
+                is_train=is_train,
+                labels=labels,
+                logits = logits,
+                fourier_basis=fourier_basis, 
+                all_data=all_data
+            )
+            
+            excluded_loss_val = calculate_excluded_loss(
+                logits = logits,
+                key_freqs = key_freqs,
+                fourier_basis = fourier_basis,
+                is_train=is_train,
+                config = self.config,
+                is_test = is_test,
+                labels=labels
+            )
+            
+            coefficients_val = calculate_coefficients(
+                p = self.config.p, 
+                logits = logits, 
+                fourier_basis = fourier_basis, 
+                key_freqs = key_freqs, 
+                device = self.config.device
+            )
+
             metrics = {
                 'epoch': epoch, 
-                'trig_loss': calculate_trig_loss(config = self.config,
-                    model = self.model,
-                    train = train,
-                    key_freqs = key_freqs,
-                    is_test=is_test,
-                    is_train=is_train,
-                    labels=labels,
-                    logits = logits,
-                    fourier_basis=fourier_basis, 
-                    all_data=all_data),
+                'trig_loss': trig_loss_val,
                 'sum_of_squared_weights': sum_sq_weights(),
-                'excluded_loss': calculate_excluded_loss(
-                    logits = logits,
-                    key_freqs = key_freqs,
-                    fourier_basis = fourier_basis,
-                    is_train=is_train,
-                    config = self.config,
-                    is_test = is_test,
-                    labels=labels),
-                'coefficients': calculate_coefficients(p = self.config.p, logits = logits, fourier_basis = fourier_basis, key_freqs = key_freqs, device = self.config.device),
+                'excluded_loss': excluded_loss_val,
+                'coefficients': coefficients_val,
             }
-            wandb.log(metrics)
-            print("Logged metrics to wandb")
+            
+            # Print key metrics
+            print(f'Trig loss: {trig_loss_val}')
+            print(f'Excluded loss: {excluded_loss_val}')
+            print(f'Num key freqs: {len(key_freqs)}')
+            print('=== Metrics done ===\n')
+            
+            #wandb.log(metrics)
             self.metrics_dictionary[epoch].update(metrics)
 
 def train_model(config: Config):
@@ -598,6 +624,7 @@ def train_model(config: Config):
         if config.is_it_time_to_save(epoch = epoch):
             # TODO this also used to do a check about test loss- pretty sure not necessary
             world.save_epoch(epoch = epoch)
+        # TODO: remove comment
         if config.is_it_time_to_take_metrics(epoch = epoch):
             world.take_metrics(epoch = epoch, train = world.train)
 
